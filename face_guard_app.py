@@ -91,6 +91,35 @@ def single_instance():
     return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
 
 
+# --------------------------------------------------------------------------- intruder rules
+
+STRANGER_MAX_SCORE = 0.25  # match score must be at most this to be "definitely not you"
+STRANGER_MIN_CONF = 0.90   # detector must be very sure it's a face
+STRANGER_FRAMES = 4        # ...in this many frames, before the alarm sounds
+EDGE_MARGIN = 6            # face must not touch the edge of the picture (px)
+MIN_FACE = 60              # face must be at least this wide (px)
+
+
+def classify_face(frame, f, owner, recognizer, threshold):
+    """Returns ('owner'|'stranger'|'unsure', match score) for one detected face."""
+    score = fg.best_score(owner, fg.embed(recognizer, frame, f))
+    if score >= threshold:
+        return "owner", score
+    h_img, w_img = frame.shape[:2]
+    x, y, w, h = (float(v) for v in f[:4])
+    eye_a, eye_b, nose = float(f[4]), float(f[6]), float(f[8])
+    clear = (
+        float(f[14]) >= STRANGER_MIN_CONF
+        and w >= MIN_FACE
+        and x >= EDGE_MARGIN and y >= EDGE_MARGIN
+        and x + w <= w_img - EDGE_MARGIN and y + h <= h_img - EDGE_MARGIN
+        and min(eye_a, eye_b) < nose < max(eye_a, eye_b)   # facing the camera
+    )
+    if clear and score <= STRANGER_MAX_SCORE:
+        return "stranger", score
+    return "unsure", score
+
+
 # --------------------------------------------------------------------------- app
 
 class FaceGuardApp:
@@ -109,6 +138,7 @@ class FaceGuardApp:
         self.detail = ""
         self.next_check = time.time() + self.interval()
         self.detector = self.recognizer = self.owner = None
+        self.stranger_hits, self.stranger_frame = 0, None
         self.dashboard = None
         self.dash_open = False
         self.dash_lock = threading.Lock()
@@ -253,21 +283,35 @@ class FaceGuardApp:
             self.owner = np.load(fg.OWNER_FILE) if fg.OWNER_FILE.exists() else None
 
     def look(self, cap, seconds):
-        """Watch for up to `seconds`. Returns ('owner'|'stranger'|'none', frame)."""
+        """Watch for up to `seconds`. Returns ('owner'|'stranger'|'none', frame).
+
+        'stranger' needs STRANGER_FRAMES frames (counted across calls in one
+        check) of a clear, front-facing, fully visible face that is clearly not
+        you. Anything less certain (you at the edge of the frame, turned away,
+        in the dark) counts as 'none', so it locks silently instead.
+        """
         end = time.time() + seconds
-        seen, last = "none", None
+        last = None
         while time.time() < end and not self.stopping.is_set():
             ok, frame = cap.read()
             if not ok:
                 time.sleep(0.05)
                 continue
             last = frame
+            stranger_here = False
             for f in fg.detect(self.detector, frame):
-                score = fg.best_score(self.owner, fg.embed(self.recognizer, frame, f))
-                if score >= self.cfg["threshold"]:
+                kind, _ = classify_face(frame, f, self.owner, self.recognizer,
+                                        self.cfg["threshold"])
+                if kind == "owner":
+                    self.stranger_hits = 0
                     return "owner", frame
-                seen = "stranger"
-        return seen, last
+                stranger_here |= kind == "stranger"
+            if stranger_here:
+                self.stranger_hits += 1
+                self.stranger_frame = frame
+                if self.stranger_hits >= STRANGER_FRAMES:
+                    return "stranger", frame
+        return "none", last
 
     def save_intruder(self, frame):
         fg.log("unknown face - locking")
@@ -294,6 +338,7 @@ class FaceGuardApp:
                 self.refresh()
                 for _ in range(5):          # let the camera adjust its exposure
                     cap.read()
+                self.stranger_hits, self.stranger_frame = 0, None
                 result, frame = self.look(cap, self.cfg["check_seconds"])
                 fg.log(f"check: {result}")
                 if result == "owner":
@@ -325,7 +370,8 @@ class FaceGuardApp:
         if self.test_mode:
             fg.log("TEST MODE: would lock now")
             return
-        fg.log("locking")
+        fg.log("locking (intruder)" if self.stranger_hits >= STRANGER_FRAMES
+               else "locking (nobody there - no sound)")
         fg.lock_pc()
         time.sleep(3)
         while fg.pc_is_locked() and not self.stopping.is_set():
