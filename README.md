@@ -24,31 +24,23 @@ or face data leave your machine.
 
 After that, it runs as an eye icon in the system tray. If you don't see it, click the `^` arrow next to the clock.
 
-## Tray menu (right-click the icon)
+## Dashboard
 
-| Item | What it does |
+Click the tray icon to open the dashboard. It has four tabs:
+
+| Tab | What's there |
 |---|---|
-| Check now | Run a check right away (handy for testing) |
-| Pause | Stop checking until you turn it back on |
-| Check every | 1, 5, 10, 15, 30 or 60 minutes |
-| Re-scan my face | Save your face again (e.g. new glasses, new lighting) |
-| Open intruder photos | Photos of unknown faces it locked for |
-| Start with Windows | Turn auto-start on/off |
-| Quit | Close Face Guard |
+| **Settings** | How often to check (1–240 min), how long to look, how long to wait before locking, face-match strictness, Start with Windows, Re-scan my face |
+| **Alarm sounds** | Turn the intruder alarm on or off, choose which sound plays, add your own sounds (MP3, WAV, WMA or M4A, **max 500 KB each**), play or remove a sound |
+| **Intruder photos** | Thumbnails of every unknown face it locked for; click to open a photo, or delete one or all |
+| **Activity log** | Every check, lock and unlock |
 
-The icon is green while idle, blue while the camera is on, and grey while paused.
+Pause and Check now are at the top of the dashboard. Right-click the tray icon for Open dashboard, Check now,
+Pause and Quit. The icon is green while idle, blue while the camera is on, and grey while paused.
 
-## Settings
+When an unknown face is seen, Face Guard locks the PC and plays the selected alarm sound at the same time.
 
-`settings.json` (next to the .exe) is created on first run. Quit the app, edit the file, and start the app again:
-
-| Key | Default | Meaning |
-|---|---|---|
-| `interval_minutes` | 15 | Time between checks |
-| `check_seconds` | 3 | How long the camera looks for you |
-| `countdown_seconds` | 15 | How long it waits for you to come back before locking |
-| `threshold` | 0.40 | How closely a face must match yours. Higher is stricter; try 0.36 if it often doesn't recognise you |
-| `camera` | 0 | Which webcam to use |
+Settings are saved in `settings.json` and your sounds in `sounds/`, both next to the .exe.
 
 ## Limitations
 

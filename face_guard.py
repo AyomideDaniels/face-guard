@@ -46,7 +46,7 @@ STARTUP_VBS = (Path(os.environ.get("APPDATA", "")) /
 
 
 def log(msg):
-    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
+    print(f"[{datetime.now():%d %b %Y %H:%M:%S}] {msg}", flush=True)
 
 
 # --------------------------------------------------------------------------- setup

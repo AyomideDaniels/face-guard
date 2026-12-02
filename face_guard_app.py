@@ -20,6 +20,7 @@ from datetime import datetime
 import pystray
 from PIL import Image, ImageDraw
 
+import alarm
 import face_guard as fg
 
 APP_NAME = "Face Guard"
@@ -34,6 +35,8 @@ DEFAULTS = {
     "camera": 0,
     "paused": False,
     "startup_configured": False,
+    "alarm_enabled": True,
+    "alarm_sound": "",  # empty = built-in siren
 }
 COLORS = {"idle": (46, 160, 67), "checking": (31, 111, 235),
           "alert": (218, 54, 51), "paused": (120, 120, 120)}
@@ -106,6 +109,11 @@ class FaceGuardApp:
         self.detail = ""
         self.next_check = time.time() + self.interval()
         self.detector = self.recognizer = self.owner = None
+        self.dashboard = None
+        self.dash_open = False
+        self.dash_lock = threading.Lock()
+        # older versions stored a full path for the custom alarm; keep just the name
+        self.cfg["alarm_sound"] = os.path.basename(self.cfg.get("alarm_sound") or "")
 
         self.icon = pystray.Icon("FaceGuard", make_icon(self.state), APP_NAME, self.build_menu())
 
@@ -126,27 +134,67 @@ class FaceGuardApp:
         return f"Status: next check in {mins} min"
 
     def build_menu(self):
-        def interval_item(m):
-            return pystray.MenuItem(
-                f"{m} minutes", lambda *_: self.set_interval(m),
-                checked=lambda _: self.cfg["interval_minutes"] == m, radio=True)
-
         return pystray.Menu(
             pystray.MenuItem(self.status_text, None, enabled=False),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Check now", lambda *_: self.check_now(), default=True),
+            pystray.MenuItem("Open dashboard", lambda *_: self.open_dashboard(), default=True),
+            pystray.MenuItem("Check now", lambda *_: self.check_now()),
             pystray.MenuItem("Pause", lambda *_: self.toggle_pause(),
                              checked=lambda _: self.cfg["paused"]),
-            pystray.MenuItem("Check every", pystray.Menu(
-                *[interval_item(m) for m in (1, 5, 10, 15, 30, 60)])),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Re-scan my face", lambda *_: self.start_enroll()),
-            pystray.MenuItem("Open intruder photos", lambda *_: self.open_intruders()),
-            pystray.MenuItem("Start with Windows", lambda *_: self.toggle_startup(),
-                             checked=lambda _: startup_enabled()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", lambda *_: self.quit()),
         )
+
+    # ----- dashboard
+    def open_dashboard(self):
+        with self.dash_lock:
+            if self.dash_open:
+                if self.dashboard is not None:
+                    self.dashboard.focus_request.set()
+                return
+            self.dash_open = True
+        threading.Thread(target=self._run_dashboard, daemon=True).start()
+
+    def _run_dashboard(self):
+        import dashboard
+        try:
+            self.dashboard = dashboard.Dashboard(self)
+            self.dashboard.run()
+        except Exception as e:
+            fg.log(f"dashboard error: {e!r}")
+        finally:
+            with self.dash_lock:
+                self.dashboard = None
+                self.dash_open = False
+
+    # helpers used by the dashboard
+    icon_image = staticmethod(make_icon)
+    log_file = LOG_FILE
+    startup_enabled = staticmethod(startup_enabled)
+
+    def set_startup(self, on):
+        set_startup(on)
+        self.refresh()
+
+    def update_settings(self, changes):
+        interval_changed = ("interval_minutes" in changes and
+                            changes["interval_minutes"] != self.cfg["interval_minutes"])
+        self.cfg.update(changes)
+        self.save()
+        if interval_changed:
+            self.next_check = time.time() + self.interval()
+        self.refresh()
+
+    def clear_log(self):
+        try:
+            if getattr(sys.stdout, "name", None) == str(LOG_FILE):
+                sys.stdout.seek(0)
+                sys.stdout.truncate()
+            else:
+                open(LOG_FILE, "w").close()
+        except OSError:
+            pass
+        fg.log("log cleared")
 
     def refresh(self):
         state = "paused" if self.cfg["paused"] and self.state == "idle" else self.state
@@ -154,29 +202,15 @@ class FaceGuardApp:
         self.icon.title = f"{APP_NAME} - {self.status_text()[8:]}"
         self.icon.update_menu()
 
-    def set_interval(self, m):
-        self.cfg["interval_minutes"] = m
-        self.save()
-        self.next_check = time.time() + self.interval()
-        self.refresh()
-
     def toggle_pause(self):
         self.cfg["paused"] = not self.cfg["paused"]
         self.save()
         self.next_check = time.time() + self.interval()
         self.refresh()
 
-    def toggle_startup(self):
-        set_startup(not startup_enabled())
-        self.refresh()
-
     def check_now(self):
         self.next_check = time.time()
         self.wake.set()
-
-    def open_intruders(self):
-        fg.INTRUDERS.mkdir(exist_ok=True)
-        os.startfile(fg.INTRUDERS)
 
     def quit(self):
         self.stopping.set()
@@ -237,6 +271,8 @@ class FaceGuardApp:
 
     def save_intruder(self, frame):
         fg.log("unknown face - locking")
+        if self.cfg["alarm_enabled"]:
+            alarm.play(self.cfg["alarm_sound"])
         if frame is None:
             return
         import cv2
@@ -246,7 +282,7 @@ class FaceGuardApp:
     def run_check(self):
         self.load()
         if self.owner is None:
-            self.notify("No face saved yet. Right-click the tray icon > Re-scan my face.")
+            self.notify("No face saved yet. Open the dashboard > Settings > Re-scan my face.")
             return
         with self.cam_lock:
             cap = fg.open_camera(self.cfg["camera"])
@@ -327,7 +363,7 @@ class FaceGuardApp:
             icon.visible = True
             self.notify(f"Face Guard is running. It checks every "
                         f"{self.cfg['interval_minutes']} minutes. "
-                        f"Right-click the tray icon for options.")
+                        f"Click the eye icon in the tray to open the dashboard.")
             threading.Thread(target=self.worker, daemon=True).start()
 
         self.icon.run(setup)

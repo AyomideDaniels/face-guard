@@ -2,6 +2,7 @@
 data/
 intruders/
 settings.json
+sounds/
 *.log
 
 # Downloaded at first run
