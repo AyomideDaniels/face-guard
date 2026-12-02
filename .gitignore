@@ -1,0 +1,16 @@
+# Personal data - never commit
+data/
+intruders/
+settings.json
+*.log
+
+# Downloaded at first run
+models/
+
+# Build output (the .exe is published as a GitHub Release instead)
+*.exe
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
