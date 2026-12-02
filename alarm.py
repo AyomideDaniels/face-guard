@@ -1,28 +1,31 @@
 """
 Intruder alarm sound for Face Guard.
 
-Plays an audio file (MP3, WAV, WMA or M4A) through Windows' built-in media
-player engine (MCI), so no extra libraries are needed. Custom sounds are
-limited to 500 KB so the alarm stays short.
+Plays an audio file with the computer's built-in player, so no extra
+libraries are needed: Windows' media engine (MCI) or macOS's `afplay`.
+Custom sounds are limited to 500 KB so the alarm stays short.
 """
 
 import ctypes
 import math
 import shutil
 import struct
+import subprocess
 import threading
 import wave
 from pathlib import Path
 
 import face_guard as fg
+import osutil
 
 SOUNDS = fg.HERE / "sounds"
 DEFAULT_SOUND = SOUNDS / "default_alarm.wav"
 MAX_BYTES = 500 * 1024
-ALLOWED = {".mp3", ".wav", ".wma", ".m4a"}
+ALLOWED = {".mp3", ".wav", ".wma", ".m4a"} if osutil.IS_WIN else {".mp3", ".wav", ".m4a"}
+FORMATS_TEXT = "MP3, WAV, WMA or M4A" if osutil.IS_WIN else "MP3, WAV or M4A"
 
-_winmm = ctypes.windll.winmm
 _play_lock = threading.Lock()
+_mac_proc = None
 
 
 class AlarmError(Exception):
@@ -30,13 +33,27 @@ class AlarmError(Exception):
 
 
 def _mci(cmd):
+    winmm = ctypes.windll.winmm
     buf = ctypes.create_unicode_buffer(256)
-    err = _winmm.mciSendStringW(cmd, buf, 255, None)
+    err = winmm.mciSendStringW(cmd, buf, 255, None)
     if err:
         msg = ctypes.create_unicode_buffer(256)
-        _winmm.mciGetErrorStringW(err, msg, 255)
+        winmm.mciGetErrorStringW(err, msg, 255)
         raise AlarmError(msg.value or f"MCI error {err}")
     return buf.value
+
+
+def _can_play(path):
+    if osutil.IS_WIN:
+        try:
+            _mci(f'open "{path}" type mpegvideo alias fg_check')
+            _mci("close fg_check")
+            return True
+        except AlarmError:
+            return False
+    if osutil.IS_MAC:
+        return subprocess.run(["afinfo", str(path)], capture_output=True).returncode == 0
+    return True
 
 
 def make_default_sound():
@@ -63,19 +80,14 @@ def check_file(path):
     if not path.is_file():
         raise AlarmError("File not found.")
     if path.suffix.lower() not in ALLOWED:
-        raise AlarmError("Use an MP3, WAV, WMA or M4A file.")
+        raise AlarmError(f"Use an {FORMATS_TEXT} file.")
     size = path.stat().st_size
     if size > MAX_BYTES:
         raise AlarmError(f"That file is {size / 1024:.0f} KB. The limit is "
                          f"{MAX_BYTES // 1024} KB - pick a shorter sound.")
-    # Make sure Windows can actually open it.
-    alias = "fg_check"
-    try:
-        _mci(f'open "{path}" type mpegvideo alias {alias}')
-    except AlarmError:
-        raise AlarmError("Windows can't play that file - it may be damaged "
-                         "or not really an audio file.") from None
-    _mci(f"close {alias}")
+    if not _can_play(path):
+        raise AlarmError("Your computer can't play that file - it may be damaged "
+                         "or not really an audio file.")
 
 
 # ----- sound library (every file in the sounds folder) -----
@@ -124,6 +136,11 @@ def play_blocking(path):
     if not path.exists():
         path = make_default_sound()
     with _play_lock:  # never two alarms on top of each other
+        if not osutil.IS_WIN:
+            global _mac_proc
+            _mac_proc = subprocess.Popen(["afplay", "-v", "1", str(path)])
+            _mac_proc.wait()
+            return
         alias = "fg_alarm"
         try:
             _mci(f"close {alias}")
@@ -141,6 +158,10 @@ def play_blocking(path):
 
 
 def stop():
+    if not osutil.IS_WIN:
+        if _mac_proc and _mac_proc.poll() is None:
+            _mac_proc.terminate()
+        return
     try:
         _mci("stop fg_alarm")
     except AlarmError:

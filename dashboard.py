@@ -14,6 +14,7 @@ from PIL import Image, ImageTk
 
 import alarm
 import face_guard as fg
+import osutil
 
 LOG_LINES = 500
 MAX_PHOTOS = 60
@@ -77,9 +78,10 @@ class Dashboard:
         self.root.destroy()
 
     def tick(self):
+        status = self.app.status_text()[8:]  # (also refreshes cfg in helper-process mode)
         paused = self.app.cfg["paused"]
         self.status.configure(text=("Paused - not checking" if paused
-                                    else self.app.status_text()[8:].capitalize()))
+                                    else status[:1].upper() + status[1:]))
         self.pause_btn.configure(text="Resume" if paused else "Pause")
         if self.focus_request.is_set():
             self.focus_request.clear()
@@ -90,9 +92,6 @@ class Dashboard:
 
     def toggle_pause(self):
         self.app.toggle_pause()
-        self.tick_once()
-
-    def tick_once(self):
         paused = self.app.cfg["paused"]
         self.pause_btn.configure(text="Resume" if paused else "Pause")
 
@@ -152,7 +151,7 @@ class Dashboard:
         self.saved_lbl.pack(side="left", padx=10)
 
         ttk.Separator(f).grid(row=9, column=0, columnspan=4, sticky="ew", pady=18)
-        ttk.Checkbutton(f, text="Start Face Guard when Windows starts", variable=self.v_startup,
+        ttk.Checkbutton(f, text=osutil.startup_label(), variable=self.v_startup,
                         command=lambda: self.app.set_startup(self.v_startup.get())).grid(
             row=10, column=0, columnspan=4, sticky="w")
         rf = ttk.Frame(f)
@@ -190,7 +189,7 @@ class Dashboard:
         ttk.Checkbutton(f, text="Play an alarm when an intruder is seen", variable=self.v_alarm,
                         command=lambda: self.app.update_settings(
                             {"alarm_enabled": self.v_alarm.get()})).pack(anchor="w")
-        ttk.Label(f, text="Pick which sound plays, or add your own. MP3, WAV, WMA or M4A, "
+        ttk.Label(f, text=f"Pick which sound plays, or add your own. {alarm.FORMATS_TEXT}, "
                          f"max {alarm.MAX_BYTES // 1024} KB each.",
                   style="Hint.TLabel").pack(anchor="w", pady=(4, 10))
 
@@ -232,7 +231,8 @@ class Dashboard:
     def add_sound(self):
         path = filedialog.askopenfilename(
             parent=self.root, title=f"Add an alarm sound (max {alarm.MAX_BYTES // 1024} KB)",
-            filetypes=[("Audio files", "*.mp3 *.wav *.wma *.m4a"), ("All files", "*.*")])
+            filetypes=[("Audio files", " ".join("*" + e for e in sorted(alarm.ALLOWED))),
+                       ("All files", "*.*")])
         if not path:
             return
         try:
@@ -303,7 +303,8 @@ class Dashboard:
             scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", lambda _: self.layout_photos())
         self.canvas.bind("<Enter>", lambda _: self.canvas.bind_all(
-            "<MouseWheel>", lambda e: self.canvas.yview_scroll(-e.delta // 120, "units")))
+            "<MouseWheel>", lambda e: self.canvas.yview_scroll(
+                -e.delta if osutil.IS_MAC else -e.delta // 120, "units")))
         self.canvas.bind("<Leave>", lambda _: self.canvas.unbind_all("<MouseWheel>"))
         self.photo_cells = []
 
@@ -334,7 +335,7 @@ class Dashboard:
             cell = tk.Frame(self.grid, background="white", padx=6, pady=6)
             lbl = tk.Label(cell, image=tkimg, cursor="hand2", background="white")
             lbl.pack()
-            lbl.bind("<Button-1>", lambda _, p=p: os.startfile(p))
+            lbl.bind("<Button-1>", lambda _, p=p: osutil.open_path(p))
             tk.Label(cell, text=photo_caption(p), background="white",
                      font=("Segoe UI", 9)).pack(pady=(4, 0))
             ttk.Button(cell, text="Delete", width=8,
@@ -370,7 +371,7 @@ class Dashboard:
 
     def open_photo_folder(self):
         fg.INTRUDERS.mkdir(exist_ok=True)
-        os.startfile(fg.INTRUDERS)
+        osutil.open_path(fg.INTRUDERS)
 
     # ------------------------------------------------------------------ log
     def build_log(self):
@@ -381,7 +382,7 @@ class Dashboard:
         ttk.Label(bar, text="Every check, lock and unlock, newest at the bottom.",
                   style="Hint.TLabel").pack(side="left")
         ttk.Button(bar, text="Clear log", command=self.clear_log).pack(side="right")
-        ttk.Button(bar, text="Open log file", command=lambda: os.startfile(self.app.log_file)
+        ttk.Button(bar, text="Open log file", command=lambda: osutil.open_path(self.app.log_file)
                    ).pack(side="right", padx=6)
         ttk.Button(bar, text="Refresh", command=self.load_log).pack(side="right")
         wrap = ttk.Frame(f)

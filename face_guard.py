@@ -1,5 +1,5 @@
 """
-Face Guard - locks your Windows PC when you walk away or a stranger sits down.
+Face Guard - locks your Windows PC or Mac when you walk away or a stranger sits down.
 
 Uses OpenCV's YuNet face detector and SFace face recognizer (both run locally,
 nothing leaves your machine).
@@ -12,20 +12,20 @@ Commands:
 """
 
 import argparse
-import ctypes
 import os
-import subprocess
+import shutil
+import ssl
 import sys
 import time
 import urllib.request
 from datetime import datetime
-from pathlib import Path
+
+import osutil
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 
-# When packaged as FaceGuard.exe, keep data next to the .exe (not in the temp unpack dir).
-HERE = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
-        else Path(__file__).resolve().parent)
+# Windows .exe: next to the .exe.  Mac .app: ~/Library/Application Support/FaceGuard.
+HERE = osutil.data_dir()
 MODELS = HERE / "models"
 DATA = HERE / "data"
 INTRUDERS = HERE / "intruders"
@@ -41,9 +41,6 @@ RECOGNIZER_PATH = MODELS / "face_recognition_sface_2021dec.onnx"
 # SFace cosine similarity: >= 0.363 is OpenCV's recommended "same person" cutoff.
 DEFAULT_MATCH = 0.40
 
-STARTUP_VBS = (Path(os.environ.get("APPDATA", "")) /
-               r"Microsoft\Windows\Start Menu\Programs\Startup\FaceGuard.vbs")
-
 
 def log(msg):
     print(f"[{datetime.now():%d %b %Y %H:%M:%S}] {msg}", flush=True)
@@ -53,13 +50,19 @@ def log(msg):
 
 def cmd_setup(_args):
     MODELS.mkdir(exist_ok=True)
+    try:  # bundled apps (esp. on Mac) may not see the system's certificates
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        ctx = ssl.create_default_context()
     for url, path in ((DETECTOR_URL, DETECTOR_PATH), (RECOGNIZER_URL, RECOGNIZER_PATH)):
         if path.exists() and path.stat().st_size > 100_000:
             log(f"already have {path.name}")
             continue
         log(f"downloading {path.name} ...")
         tmp = path.with_suffix(".part")
-        urllib.request.urlretrieve(url, tmp)
+        with urllib.request.urlopen(url, context=ctx, timeout=60) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
         tmp.replace(path)
         log(f"saved {path.name} ({path.stat().st_size / 1e6:.1f} MB)")
     log("models ready. Next: python face_guard.py enroll")
@@ -78,7 +81,9 @@ def load_models():
 
 def open_camera(index):
     import cv2
-    cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+    backend = cv2.CAP_DSHOW if osutil.IS_WIN else (
+        cv2.CAP_AVFOUNDATION if osutil.IS_MAC else cv2.CAP_ANY)
+    cap = cv2.VideoCapture(index, backend)
     if not cap.isOpened():
         cap = cv2.VideoCapture(index)
     if not cap.isOpened():
@@ -154,15 +159,11 @@ def cmd_enroll(args):
 # --------------------------------------------------------------------------- guard
 
 def lock_pc():
-    ctypes.windll.user32.LockWorkStation()
+    osutil.lock_screen()
 
 
 def pc_is_locked():
-    # LogonUI.exe runs while the lock screen is up.
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq LogonUI.exe", "/NH"],
-                         capture_output=True, text=True,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-    return "LogonUI.exe" in out
+    return osutil.screen_locked()
 
 
 def cmd_run(args):
@@ -267,24 +268,15 @@ def cmd_run(args):
 # --------------------------------------------------------------------------- autostart
 
 def cmd_autostart(args):
-    if args.state == "off":
-        if STARTUP_VBS.exists():
-            STARTUP_VBS.unlink()
-        log("Autostart removed.")
-        return
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    exe = pythonw if pythonw.exists() else Path(sys.executable)
-    cmd = f'"{exe}" "{Path(__file__).resolve()}" run'
-    STARTUP_VBS.write_text(
-        'CreateObject("WScript.Shell").Run "' + cmd.replace('"', '""') + '", 0, False\r\n',
-        encoding="utf-8")
-    log(f"Autostart on: Face Guard will start hidden at login ({STARTUP_VBS}).")
+    # Starts the tray app (face_guard_app.py) when you log in.
+    osutil.set_startup(args.state == "on")
+    log(f"Autostart {args.state}.")
 
 
 # --------------------------------------------------------------------------- main
 
 def main():
-    p = argparse.ArgumentParser(description="Lock Windows when you leave or a stranger appears.")
+    p = argparse.ArgumentParser(description="Lock your computer when you leave or a stranger appears.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("setup", help="download face models").set_defaults(func=cmd_setup)

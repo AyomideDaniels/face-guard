@@ -2,4 +2,5 @@
 numpy
 pystray
 pillow
+certifi
 pyinstaller

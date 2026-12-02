@@ -1,20 +1,25 @@
 """
-Face Guard - Windows tray app.
+Face Guard - tray / menu-bar app for Windows and macOS.
 
 Every N minutes (default 15) it turns the webcam on for 1-3 seconds to see if
-you are at the screen. If you are, the camera goes straight off again. If not,
-it warns you and counts down 15 seconds (camera stays on so it can see you come
-back). If you still aren't there when the countdown ends, Windows is locked.
+you are at the screen. If you are, the camera goes straight off again. If a
+clear, unknown face is there, it locks immediately and plays the alarm. If
+nobody is there, it silently waits (default 15 s) for you to come back, then
+locks without a sound.
+
+On macOS only one part of a program may draw windows, and the menu-bar icon
+already uses it, so the dashboard and face scan run as separate helper
+processes there. They talk to the main app through small files in the data
+folder (settings.json, .command, .status.json).
 """
 
 import argparse
-import ctypes
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
-import winreg
 from datetime import datetime
 
 import pystray
@@ -22,11 +27,14 @@ from PIL import Image, ImageDraw
 
 import alarm
 import face_guard as fg
+import osutil
 
 APP_NAME = "Face Guard"
 CONFIG_FILE = fg.HERE / "settings.json"
 LOG_FILE = fg.HERE / "FaceGuard.log"
-RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+COMMAND_FILE = fg.HERE / ".command"
+STATUS_FILE = fg.HERE / ".status.json"
+HELPER_PROCESSES = osutil.IS_MAC  # dashboard / face scan in their own process
 DEFAULTS = {
     "interval_minutes": 15,
     "check_seconds": 3,
@@ -55,40 +63,34 @@ def make_icon(state, size=64):
     return img
 
 
-def startup_command():
-    if getattr(sys, "frozen", False):
-        return f'"{sys.executable}"'
-    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    return f'"{pyw}" "{os.path.abspath(__file__)}"'
+def load_settings():
+    cfg = dict(DEFAULTS)
+    if CONFIG_FILE.exists():
+        try:
+            cfg.update(json.loads(CONFIG_FILE.read_text()))
+        except ValueError:
+            pass
+    # older versions stored a full path for the custom alarm; keep just the name
+    cfg["alarm_sound"] = os.path.basename(cfg.get("alarm_sound") or "")
+    return cfg
 
 
-def startup_enabled():
+def save_settings(cfg):
+    tmp = CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2))
+    tmp.replace(CONFIG_FILE)
+
+
+def truncate_log():
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            winreg.QueryValueEx(k, "FaceGuard")
-            return True
-    except OSError:
-        return False
-
-
-def set_startup(on):
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-        if on:
-            winreg.SetValueEx(k, "FaceGuard", 0, winreg.REG_SZ, startup_command())
+        if getattr(sys.stdout, "name", None) == str(LOG_FILE):
+            sys.stdout.seek(0)
+            sys.stdout.truncate()
         else:
-            try:
-                winreg.DeleteValue(k, "FaceGuard")
-            except FileNotFoundError:
-                pass
-
-
-def message_box(text, title=APP_NAME):
-    ctypes.windll.user32.MessageBoxW(None, text, title, 0x40)
-
-
-def single_instance():
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\FaceGuardSingleInstance")
-    return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+            open(LOG_FILE, "w").close()
+    except OSError:
+        pass
+    fg.log("log cleared")
 
 
 # --------------------------------------------------------------------------- intruder rules
@@ -124,12 +126,8 @@ def classify_face(frame, f, owner, recognizer, threshold):
 
 class FaceGuardApp:
     def __init__(self, test_mode=False):
-        self.cfg = dict(DEFAULTS)
-        if CONFIG_FILE.exists():
-            try:
-                self.cfg.update(json.loads(CONFIG_FILE.read_text()))
-            except ValueError:
-                pass
+        self.cfg = load_settings()
+        self.cfg_mtime = CONFIG_FILE.stat().st_mtime if CONFIG_FILE.exists() else 0
         self.test_mode = test_mode  # never actually locks
         self.cam_lock = threading.Lock()
         self.wake = threading.Event()
@@ -142,14 +140,14 @@ class FaceGuardApp:
         self.dashboard = None
         self.dash_open = False
         self.dash_lock = threading.Lock()
-        # older versions stored a full path for the custom alarm; keep just the name
-        self.cfg["alarm_sound"] = os.path.basename(self.cfg.get("alarm_sound") or "")
+        self.dash_proc = None
 
         self.icon = pystray.Icon("FaceGuard", make_icon(self.state), APP_NAME, self.build_menu())
 
     # ----- config
     def save(self):
-        CONFIG_FILE.write_text(json.dumps(self.cfg, indent=2))
+        save_settings(self.cfg)
+        self.cfg_mtime = CONFIG_FILE.stat().st_mtime
 
     def interval(self):
         return self.cfg["interval_minutes"] * 60
@@ -177,6 +175,10 @@ class FaceGuardApp:
 
     # ----- dashboard
     def open_dashboard(self):
+        if HELPER_PROCESSES:
+            if self.dash_proc is None or self.dash_proc.poll() is not None:
+                self.dash_proc = subprocess.Popen(osutil.self_command("--dashboard"))
+            return
         with self.dash_lock:
             if self.dash_open:
                 if self.dashboard is not None:
@@ -200,10 +202,10 @@ class FaceGuardApp:
     # helpers used by the dashboard
     icon_image = staticmethod(make_icon)
     log_file = LOG_FILE
-    startup_enabled = staticmethod(startup_enabled)
+    startup_enabled = staticmethod(osutil.startup_enabled)
 
     def set_startup(self, on):
-        set_startup(on)
+        osutil.set_startup(on)
         self.refresh()
 
     def update_settings(self, changes):
@@ -216,21 +218,15 @@ class FaceGuardApp:
         self.refresh()
 
     def clear_log(self):
-        try:
-            if getattr(sys.stdout, "name", None) == str(LOG_FILE):
-                sys.stdout.seek(0)
-                sys.stdout.truncate()
-            else:
-                open(LOG_FILE, "w").close()
-        except OSError:
-            pass
-        fg.log("log cleared")
+        truncate_log()
 
     def refresh(self):
         state = "paused" if self.cfg["paused"] and self.state == "idle" else self.state
         self.icon.icon = make_icon(state)
         self.icon.title = f"{APP_NAME} - {self.status_text()[8:]}"
         self.icon.update_menu()
+        if HELPER_PROCESSES:
+            self.write_status()
 
     def toggle_pause(self):
         self.cfg["paused"] = not self.cfg["paused"]
@@ -245,6 +241,8 @@ class FaceGuardApp:
     def quit(self):
         self.stopping.set()
         self.wake.set()
+        if self.dash_proc and self.dash_proc.poll() is None:
+            self.dash_proc.terminate()
         self.icon.stop()
 
     def notify(self, text):
@@ -253,6 +251,39 @@ class FaceGuardApp:
             self.icon.notify(text, APP_NAME)
         except Exception:
             pass
+
+    # ----- talking to the helper dashboard process (macOS)
+    def write_status(self):
+        try:
+            STATUS_FILE.write_text(json.dumps({"status": self.status_text(),
+                                               "paused": self.cfg["paused"]}))
+        except OSError:
+            pass
+
+    def sync_from_files(self):
+        try:
+            mtime = CONFIG_FILE.stat().st_mtime
+        except OSError:
+            mtime = 0
+        if mtime and mtime != self.cfg_mtime:
+            self.cfg_mtime = mtime
+            old_interval = self.cfg["interval_minutes"]
+            self.cfg = load_settings()
+            if self.cfg["interval_minutes"] != old_interval:
+                self.next_check = time.time() + self.interval()
+            self.refresh()
+        if COMMAND_FILE.exists():
+            try:
+                commands = COMMAND_FILE.read_text().split()
+                COMMAND_FILE.unlink()
+            except OSError:
+                commands = []
+            for c in commands:
+                if c == "check_now":
+                    self.next_check = time.time()
+                elif c == "enroll":
+                    self.start_enroll()
+        self.write_status()
 
     # ----- enroll
     def start_enroll(self):
@@ -263,9 +294,15 @@ class FaceGuardApp:
             self.detail = "scanning your face"
             self.refresh()
             try:
-                fg.cmd_enroll(argparse.Namespace(samples=20, camera=self.cfg["camera"], add=False))
-                self.owner = None  # reload next check
-                self.notify("Your face is saved. Face Guard is watching.")
+                if HELPER_PROCESSES:
+                    code = subprocess.call(osutil.self_command("--enroll"))
+                    if code == 0:
+                        self.owner = None
+                else:
+                    fg.cmd_enroll(argparse.Namespace(samples=20, camera=self.cfg["camera"],
+                                                     add=False))
+                    self.owner = None  # reload next check
+                    self.notify("Your face is saved. Face Guard is watching.")
             except SystemExit as e:
                 if e.code:
                     self.notify(str(e.code))
@@ -383,13 +420,17 @@ class FaceGuardApp:
         if not fg.OWNER_FILE.exists():
             self.notify("Welcome! Let's save your face first.")
             self.enroll()
+        tick = 1.0 if HELPER_PROCESSES else 30.0
         while not self.stopping.is_set():
-            self.wake.wait(timeout=max(0.0, min(30.0, self.next_check - time.time())))
+            self.wake.wait(timeout=max(0.0, min(tick, self.next_check - time.time())))
             self.wake.clear()
             if self.stopping.is_set():
                 break
+            if HELPER_PROCESSES:
+                self.sync_from_files()
             if time.time() < self.next_check:
-                self.refresh()  # keeps the "next check in" text fresh
+                if not HELPER_PROCESSES:
+                    self.refresh()  # keeps the "next check in" text fresh
                 continue
             try:
                 if not self.cfg["paused"] and not fg.pc_is_locked():
@@ -401,43 +442,125 @@ class FaceGuardApp:
 
     def run(self):
         if not self.cfg["startup_configured"]:
-            set_startup(True)
+            osutil.set_startup(True)
             self.cfg["startup_configured"] = True
             self.save()
 
         def setup(icon):
             icon.visible = True
+            where = "tray" if osutil.IS_WIN else "menu bar"
             self.notify(f"Face Guard is running. It checks every "
                         f"{self.cfg['interval_minutes']} minutes. "
-                        f"Click the eye icon in the tray to open the dashboard.")
+                        f"Click the eye icon in the {where} to open the dashboard.")
             threading.Thread(target=self.worker, daemon=True).start()
 
         self.icon.run(setup)
 
 
+# --------------------------------------------------------------------------- helper-process side
+
+class RemoteApp:
+    """What the dashboard needs, when it runs in its own process (macOS)."""
+    icon_image = staticmethod(make_icon)
+    log_file = LOG_FILE
+    startup_enabled = staticmethod(osutil.startup_enabled)
+
+    def __init__(self):
+        self.cfg = load_settings()
+
+    def _send(self, command):
+        with open(COMMAND_FILE, "a") as f:
+            f.write(command + "\n")
+
+    def status_text(self, _=None):
+        self.cfg = load_settings()
+        try:
+            return json.loads(STATUS_FILE.read_text())["status"]
+        except (OSError, ValueError, KeyError):
+            return "Status: Face Guard isn't running"
+
+    def update_settings(self, changes):
+        self.cfg = load_settings()
+        self.cfg.update(changes)
+        save_settings(self.cfg)
+
+    def toggle_pause(self):
+        self.update_settings({"paused": not load_settings()["paused"]})
+
+    def check_now(self):
+        self._send("check_now")
+
+    def start_enroll(self):
+        self._send("enroll")
+
+    def set_startup(self, on):
+        osutil.set_startup(on)
+
+    def clear_log(self):
+        truncate_log()
+
+
+# --------------------------------------------------------------------------- entry points
+
+def selftest():
+    """Quick non-interactive check used by the build pipeline."""
+    import numpy as np
+    print("data folder:", fg.HERE)
+    fg.cmd_setup(None)
+    detector, recognizer = fg.load_models()
+    blank = np.zeros((480, 640, 3), np.uint8)
+    print("faces in blank image:", len(fg.detect(detector, blank)))
+    face = np.array([220, 120, 200, 240, 270, 210, 370, 210, 320, 270, 280, 330, 360, 330, 0.97],
+                    np.float32)
+    print("embedding size:", fg.embed(recognizer, blank, face).shape[0])
+    print("default alarm:", alarm.make_default_sound().stat().st_size, "bytes;",
+          "formats:", alarm.FORMATS_TEXT)
+    import tkinter  # noqa: F401  (dashboard needs it)
+    import dashboard  # noqa: F401
+    print("screen locked now:", fg.pc_is_locked())
+    print("SELFTEST OK")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--test", action="store_true", help="never actually lock")
-    args = p.parse_args()
+    p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--dashboard", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--enroll", action="store_true", help=argparse.SUPPRESS)
+    args, _ = p.parse_known_args()  # macOS may add its own -psn_ argument
 
-    # No console in the .exe: send log output to a file.
+    if args.selftest:
+        selftest()
+        return
+
+    # No console in the app: send log output to a file.
     try:
         sys.stdout = sys.stderr = open(LOG_FILE, "a", buffering=1, encoding="utf-8")
     except OSError:
         pass
 
-    if not single_instance():
-        message_box("Face Guard is already running.\nLook for the eye icon in the "
-                    "system tray (bottom-right, maybe under the ^ arrow).")
+    if args.dashboard:
+        import dashboard
+        dashboard.Dashboard(RemoteApp()).run()
+        return
+    if args.enroll:
+        cfg = load_settings()
+        fg.cmd_enroll(argparse.Namespace(samples=20, camera=cfg["camera"], add=False))
+        return
+
+    if not osutil.single_instance():
+        where = ("system tray (bottom-right, maybe under the ^ arrow)" if osutil.IS_WIN
+                 else "menu bar (top-right of the screen)")
+        osutil.message_box(f"Face Guard is already running.\nLook for the eye icon in the {where}.")
         return
     if not (fg.DETECTOR_PATH.exists() and fg.RECOGNIZER_PATH.exists()):
-        message_box("First run: Face Guard will now download its face models "
-                    "(about 40 MB) from OpenCV's GitHub. Click OK to continue.")
+        osutil.message_box("First run: Face Guard will now download its face models "
+                           "(about 40 MB) from OpenCV's GitHub. Click OK to continue.")
         try:
             fg.cmd_setup(None)
         except Exception as e:
-            message_box(f"Could not download the face models:\n{e}\n\n"
-                        "Check your internet connection and start Face Guard again.")
+            osutil.message_box(f"Could not download the face models:\n{e}\n\n"
+                               "Check your internet connection and start Face Guard again.")
             return
     fg.log("Face Guard started")
     FaceGuardApp(test_mode=args.test).run()

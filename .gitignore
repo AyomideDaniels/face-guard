@@ -2,7 +2,12 @@
 data/
 intruders/
 settings.json
+settings.tmp
 sounds/
+.command
+.status.json
+.lock
+icon.png
 *.log
 
 # Downloaded at first run

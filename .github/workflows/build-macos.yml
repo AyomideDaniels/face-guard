@@ -1,0 +1,60 @@
+name: Build macOS app
+
+# Builds FaceGuard.app on a GitHub Mac runner and attaches it to the release.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach the Mac app to (leave empty to only build)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest   # Apple Silicon (M1 and newer)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Self-test from source
+        run: python face_guard_app.py --selftest
+
+      - name: Build FaceGuard.app
+        run: |
+          python -c "import face_guard_app as a; a.make_icon('idle', 1024).save('icon.png')"
+          pyinstaller --noconfirm --windowed --name FaceGuard --icon icon.png \
+            --osx-bundle-identifier io.github.ayomidedaniels.faceguard \
+            --hidden-import pystray._darwin face_guard_app.py
+          PLIST=dist/FaceGuard.app/Contents/Info.plist
+          plutil -insert NSCameraUsageDescription -string \
+            "Face Guard turns the camera on for a few seconds every so often to check that you are at your Mac." "$PLIST"
+          plutil -insert LSUIElement -bool true "$PLIST"
+          codesign --force --deep --sign - dist/FaceGuard.app
+
+      - name: Self-test the built app
+        run: dist/FaceGuard.app/Contents/MacOS/FaceGuard --selftest
+
+      - name: Zip
+        run: ditto -c -k --keepParent dist/FaceGuard.app FaceGuard-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FaceGuard-macOS
+          path: FaceGuard-macOS.zip
+
+      - name: Attach to release
+        if: github.event_name == 'release' || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: gh release upload "$TAG" FaceGuard-macOS.zip --clobber
